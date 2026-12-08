@@ -1,0 +1,522 @@
+---
+# Workstation bootstrap | Ubuntu (native or WSL2 with systemd)
+# Run as your regular user: ansible-playbook dev-setup.yml -K
+# No external Ansible collections required. See variables below.
+- name: Provision a backend development workstation
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+    dev_user: "{{ ansible_facts.user_id }}"
+    dev_home: "{{ ansible_facts.user_dir }}"
+    dev_path: "{{ dev_home }}/.local/bin:{{ dev_home }}/.cargo/bin:{{ dev_home }}/go/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin"
+    arch_map:
+      x86_64: amd64
+      aarch64: arm64
+    download_arch: "{{ arch_map[ansible_facts.architecture] }}"
+    java_majors: [11, 17, 21, 25]
+    java_default_major: 17
+    # Empty = resolve available standard Zulu release for that major on a fresh machine.
+    # Existing installations are reused. For exact versions, fill this mapping:
+    # java_versions: {'11': '11.0.33.1+1-zulu', '17': '17.0.21.1+2-zulu', ...}
+    java_versions: {}
+    node_version: lts/*
+    nvm_version: v0.41.0
+    # Go: empty means latest stable; existing /usr/local/go is retained.
+    go_version: ''
+    kind_version: v0.33.0
+    kubectl_version: v1.37.0
+    install_docker: true
+    docker_add_user_to_group: true
+    install_kubernetes: true
+    create_kind_cluster: false
+    kind_cluster_name: dev
+    install_codex: true
+    install_claude: true
+    install_kiro: true
+    base_packages:
+      - git
+      - curl
+      - wget
+      - jq
+      - make
+      - build-essential
+      - htop
+      - tree
+      - zip
+      - unzip
+      - httpie
+      - ripgrep
+      - fzf
+      - tmux
+      - ca-certificates
+      - gnupg
+      - bash-completion
+      - python3
+      - python3-venv
+      - python3-pip
+      - pipx
+      - openssh-client
+      - rsync
+      - shellcheck
+      - dnsutils
+      - iputils-ping
+      - netcat-openbsd
+      - lsof
+      - strace
+      - acl
+      - xz-utils
+      - file
+
+  pre_tasks:
+    - name: Validate platform and non-root execution
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.architecture in arch_map
+          - dev_user != 'root'
+          - java_default_major | int in java_majors
+          - not (create_kind_cluster | bool) or (install_docker | bool and install_kubernetes | bool)
+          - not (create_kind_cluster | bool) or (docker_add_user_to_group | bool)
+          - not (install_docker | bool) or ansible_facts.service_mgr == 'systemd'
+        fail_msg: >-
+          Use Ubuntu x86_64/ARM64 as your normal user (not sudo ansible-playbook).
+          Docker Engine requires systemd here; enable it in WSL2 and restart WSL,
+          or run with -e install_docker=false. Check cluster and Java variables.
+      tags: [always]
+
+  tasks:
+    - name: Base OS packages
+      become: true
+      ansible.builtin.apt:
+        name: "{{ base_packages }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      tags: [base]
+
+    - name: Prepare user directories
+      ansible.builtin.file:
+        path: "{{ dev_home }}/{{ item }}"
+        state: directory
+        mode: '0755'
+      loop: [.local/bin, .cache/dev-setup, projects, go/bin]
+      tags: [always]
+
+    - name: Configure common Bash environment
+      ansible.builtin.blockinfile:
+        path: "{{ dev_home }}/.bashrc"
+        create: true
+        mode: '0644'
+        marker: '# {mark} ANSIBLE DEV WORKSTATION'
+        block: |
+          export GOPATH="$HOME/go"
+          export PATH="$HOME/.local/bin:/usr/local/go/bin:$GOPATH/bin:$PATH"
+          export SDKMAN_DIR="$HOME/.sdkman"
+          if ! type sdk >/dev/null 2>&1 && [ -s "$SDKMAN_DIR/bin/sdkman-init.sh" ]; then
+              source "$SDKMAN_DIR/bin/sdkman-init.sh"
+          fi
+          export NVM_DIR="$HOME/.nvm"
+          if ! type nvm >/dev/null 2>&1 && [ -s "$NVM_DIR/nvm.sh" ]; then
+              source "$NVM_DIR/nvm.sh"
+          fi
+          if [ -s "$NVM_DIR/bash_completion" ]; then
+              source "$NVM_DIR/bash_completion"
+          fi
+          # Select an installed standard Zulu JDK, even after upgrading its patch.
+          _use_zulu_java() {
+              local version
+              version=$(find "$SDKMAN_DIR/candidates/java" -mindepth 1 -maxdepth 1 -type d -name "$1.*-zulu" -printf '%f\n' 2>/dev/null | grep -E "^$1\.[0-9.]+(\+[0-9]+)?-zulu$" | sort -V | tail -1)
+              if [ -z "$version" ]; then echo "No Zulu Java $1 installed" >&2; return 1; fi
+              sdk use java "$version"
+          }
+          alias java11='_use_zulu_java 11'
+          alias java17='_use_zulu_java 17'
+          alias java21='_use_zulu_java 21'
+          alias java25='_use_zulu_java 25'
+          alias k='kubectl'
+          if command -v kubectl >/dev/null 2>&1; then
+              source <(kubectl completion bash)
+              complete -o default -F __start_kubectl k
+          fi
+      tags: [always]
+
+    - name: Java and JVM build tools via SDKMAN
+      tags: [java]
+      block:
+        - name: Install SDKMAN without modifying shell profiles
+          ansible.builtin.shell: |
+            set -o pipefail
+            curl -fsSL 'https://get.sdkman.io?ci=true&rcupdate=false' | bash
+          args:
+            executable: /bin/bash
+            creates: "{{ dev_home }}/.sdkman/bin/sdkman-init.sh"
+          environment:
+            HOME: "{{ dev_home }}"
+            SDKMAN_DIR: "{{ dev_home }}/.sdkman"
+
+        - name: Install requested Zulu JDKs (reuse installed releases)
+          ansible.builtin.shell: |
+            export SDKMAN_DIR="$HOME/.sdkman"
+            source "$SDKMAN_DIR/bin/sdkman-init.sh" || exit 1
+            export sdkman_auto_answer=true sdkman_colour_enable=false sdkman_selfupdate_feature=false
+            set -o pipefail
+            major={{ item | string | quote }}
+            requested={{ java_versions.get(item | string, '') | quote }}
+            if [ -n "$requested" ]; then
+              if ! [[ "$requested" =~ ^${major}\.[0-9.]+(\+[0-9]+)?-zulu$ ]]; then
+                echo "Invalid standard Zulu identifier: $requested" >&2; exit 1
+              fi
+              version="$requested"
+            else
+              version=$(find "$SDKMAN_DIR/candidates/java" -mindepth 1 -maxdepth 1 -type d -name "$major.*-zulu" -printf '%f\n' 2>/dev/null | grep -E "^${major}\.[0-9.]+(\+[0-9]+)?-zulu$" | sort -V | tail -1)
+              if [ -z "$version" ]; then
+                available=$(sdk list java) || exit 1
+                version=$(printf '%s\n' "$available" | awk -F'|' '{gsub(/[[:space:]]/,"",$NF); print $NF}' | grep -E "^${major}\.[0-9.]+(\+[0-9]+)?-zulu$" | sort -V | tail -1)
+              fi
+            fi
+            if [ -z "$version" ]; then echo "No standard Zulu JDK found for $major" >&2; exit 1; fi
+            if [ ! -x "$SDKMAN_DIR/candidates/java/$version/bin/java" ]; then
+              sdk install java "$version" || exit 1
+              test -x "$SDKMAN_DIR/candidates/java/$version/bin/java" || exit 1
+              echo DEV_SETUP_CHANGED
+            fi
+            echo "Selected $version"
+          args:
+            executable: /bin/bash
+          environment:
+            HOME: "{{ dev_home }}"
+          loop: "{{ java_majors }}"
+          register: java_result
+          changed_when: "'DEV_SETUP_CHANGED' in java_result.stdout"
+
+        - name: Set default Java
+          ansible.builtin.shell: |
+            export SDKMAN_DIR="$HOME/.sdkman"
+            source "$SDKMAN_DIR/bin/sdkman-init.sh" || exit 1
+            export sdkman_auto_answer=true sdkman_colour_enable=false sdkman_selfupdate_feature=false
+            major={{ java_default_major | string | quote }}
+            version={{ java_versions.get(java_default_major | string, '') | quote }}
+            if [ -z "$version" ]; then
+              version=$(find "$SDKMAN_DIR/candidates/java" -mindepth 1 -maxdepth 1 -type d -name "$major.*-zulu" -printf '%f\n' | grep -E "^${major}\.[0-9.]+(\+[0-9]+)?-zulu$" | sort -V | tail -1)
+            fi
+            test -x "$SDKMAN_DIR/candidates/java/$version/bin/java" || exit 1
+            if [ "$(readlink -f "$SDKMAN_DIR/candidates/java/current")" != "$SDKMAN_DIR/candidates/java/$version" ]; then
+              sdk default java "$version" || exit 1
+              echo DEV_SETUP_CHANGED
+            fi
+          args:
+            executable: /bin/bash
+          environment:
+            HOME: "{{ dev_home }}"
+          register: java_default_result
+          changed_when: "'DEV_SETUP_CHANGED' in java_default_result.stdout"
+
+        - name: Install Maven and Gradle if absent from SDKMAN
+          ansible.builtin.shell: |
+            export SDKMAN_DIR="$HOME/.sdkman"
+            source "$SDKMAN_DIR/bin/sdkman-init.sh" || exit 1
+            export sdkman_auto_answer=true sdkman_colour_enable=false sdkman_selfupdate_feature=false
+            sdk install {{ item }} || exit 1
+            test -x "$SDKMAN_DIR/candidates/{{ item }}/current/bin/{{ 'mvn' if item == 'maven' else 'gradle' }}"
+          args:
+            executable: /bin/bash
+            creates: "{{ dev_home }}/.sdkman/candidates/{{ item }}/current/bin/{{ 'mvn' if item == 'maven' else 'gradle' }}"
+          environment:
+            HOME: "{{ dev_home }}"
+          loop: [maven, gradle]
+
+    - name: Go toolchain from the official distribution
+      tags: [go]
+      block:
+        - name: Check for existing official Go install
+          ansible.builtin.stat:
+            path: /usr/local/go/bin/go
+          register: go_existing
+
+        - name: Install Go on a fresh workstation
+          when: not go_existing.stat.exists
+          block:
+            - name: Fetch official Go release metadata
+              ansible.builtin.uri:
+                url: "https://go.dev/dl/?mode=json{{ '&include=all' if go_version | length > 0 else '' }}"
+                return_content: true
+              register: go_releases
+
+            - name: Select Go release
+              ansible.builtin.set_fact:
+                go_release: "{{ (go_releases.json | selectattr('version', 'equalto', 'go' ~ (go_version | regex_replace('^go', ''))) | list | first) if go_version | length > 0 else (go_releases.json | selectattr('stable', 'equalto', true) | list | first) }}"
+
+            - name: Select architecture-specific Go archive
+              ansible.builtin.set_fact:
+                go_archive: "{{ go_release.files | selectattr('os', 'equalto', 'linux') | selectattr('arch', 'equalto', download_arch) | selectattr('kind', 'equalto', 'archive') | list | first }}"
+
+            - name: Download and verify Go archive
+              ansible.builtin.get_url:
+                url: "https://go.dev/dl/{{ go_archive.filename }}"
+                dest: "{{ dev_home }}/.cache/dev-setup/{{ go_archive.filename }}"
+                checksum: "sha256:{{ go_archive.sha256 }}"
+                mode: '0644'
+
+            - name: Check for an incomplete existing Go directory
+              ansible.builtin.stat:
+                path: /usr/local/go
+              register: go_directory
+
+            - name: Refuse to overlay an existing Go directory
+              ansible.builtin.assert:
+                that: not go_directory.stat.exists
+                fail_msg: Inspect /usr/local/go and move or remove the incomplete directory before rerunning.
+
+            - name: Extract Go into /usr/local
+              become: true
+              ansible.builtin.unarchive:
+                src: "{{ dev_home }}/.cache/dev-setup/{{ go_archive.filename }}"
+                dest: /usr/local
+                remote_src: true
+
+    - name: Docker Engine from official Ubuntu APT repository
+      when: install_docker | bool
+      tags: [docker]
+      become: true
+      block:
+        - name: Ensure APT keyrings directory
+          ansible.builtin.file:
+            path: /etc/apt/keyrings
+            state: directory
+            mode: '0755'
+
+        - name: Download Docker APT signing key
+          ansible.builtin.get_url:
+            url: https://download.docker.com/linux/ubuntu/gpg
+            dest: /etc/apt/keyrings/docker.asc
+            mode: '0644'
+
+        - name: Check for legacy conflicting Docker packages
+          ansible.builtin.command:
+            argv: [dpkg-query, -W, '-f=${db:Status-Status}\n', docker.io, docker-compose, docker-compose-v2, docker-doc, podman-docker, containerd, runc]
+          register: docker_legacy_check
+          changed_when: false
+          failed_when: false
+
+        - name: Do not remove existing container software automatically
+          ansible.builtin.assert:
+            that: "'installed' not in docker_legacy_check.stdout_lines"
+            fail_msg: >-
+              Existing Docker/containerd packages may conflict with Docker CE.
+              Review the official Docker Ubuntu migration instructions before removing them;
+              this playbook does not uninstall your existing software or delete containers.
+
+        - name: Add Docker official deb822 APT repository
+          ansible.builtin.copy:
+            dest: /etc/apt/sources.list.d/docker.sources
+            mode: '0644'
+            content: |
+              Types: deb
+              URIs: https://download.docker.com/linux/ubuntu
+              Suites: {{ ansible_facts.distribution_release }}
+              Components: stable
+              Architectures: {{ download_arch }}
+              Signed-By: /etc/apt/keyrings/docker.asc
+          register: docker_repo
+
+        - name: Install Docker Engine, Compose and Buildx
+          ansible.builtin.apt:
+            name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+            state: present
+            update_cache: true
+            cache_valid_time: "{{ 0 if docker_repo.changed else 3600 }}"
+
+        - name: Enable and start Docker daemon
+          ansible.builtin.systemd:
+            name: docker
+            enabled: true
+            state: started
+
+        - name: Add developer to Docker group (root-equivalent privileges)
+          ansible.builtin.user:
+            name: "{{ dev_user }}"
+            groups: docker
+            append: true
+          when: docker_add_user_to_group | bool
+
+    - name: Kubernetes CLI, Kind and Helm
+      when: install_kubernetes | bool
+      tags: [kubernetes]
+      block:
+        - name: Install kubectl with release checksum
+          become: true
+          ansible.builtin.get_url:
+            url: "https://dl.k8s.io/release/{{ kubectl_version }}/bin/linux/{{ download_arch }}/kubectl"
+            checksum: "sha256:https://dl.k8s.io/release/{{ kubectl_version }}/bin/linux/{{ download_arch }}/kubectl.sha256"
+            dest: /usr/local/bin/kubectl
+            mode: '0755'
+
+        - name: Check for Kind in user or system PATH
+          ansible.builtin.command: /bin/bash -c 'command -v kind'
+          environment:
+            PATH: "{{ dev_path }}"
+          register: kind_existing
+          changed_when: false
+          failed_when: false
+
+        - name: Install Kind via Go module (pinned release)
+          ansible.builtin.command: "/usr/local/go/bin/go install sigs.k8s.io/kind@{{ kind_version }}"
+          environment:
+            HOME: "{{ dev_home }}"
+            PATH: "{{ dev_path }}"
+            GOPATH: "{{ dev_home }}/go"
+            GOBIN: "{{ dev_home }}/.local/bin"
+          when: kind_existing.rc != 0
+
+        - name: Check for Helm
+          ansible.builtin.command: /bin/bash -c 'command -v helm'
+          environment:
+            PATH: "{{ dev_path }}"
+          register: helm_existing
+          changed_when: false
+          failed_when: false
+
+        - name: Install Helm 4 with its official installer
+          when: helm_existing.rc != 0
+          become: true
+          ansible.builtin.shell: |
+            set -o pipefail
+            curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4 | bash
+          args:
+            executable: /bin/bash
+            creates: /usr/local/bin/helm
+          environment:
+            USE_SUDO: 'false'
+
+        - name: Create optional local Kind cluster without deleting existing ones
+          when: create_kind_cluster | bool
+          ansible.builtin.shell: |
+            set -e -o pipefail
+            name={{ kind_cluster_name | quote }}
+            kind_bin=$(command -v kind)
+            clusters=$(sg docker -c "$(printf '%q' "$kind_bin") get clusters")
+            if ! printf '%s\n' "$clusters" | grep -Fxq "$name"; then
+              sg docker -c "$(printf '%q' "$kind_bin") create cluster --name $(printf '%q' "$name")"
+              echo DEV_SETUP_CHANGED
+            fi
+          args:
+            executable: /bin/bash
+          environment:
+            HOME: "{{ dev_home }}"
+            PATH: "{{ dev_path }}"
+          register: kind_cluster_result
+          changed_when: "'DEV_SETUP_CHANGED' in kind_cluster_result.stdout"
+
+    - name: Node.js and npm via NVM
+      tags: [node]
+      block:
+        - name: Install NVM (pinned installer)
+          ansible.builtin.shell: |
+            set -o pipefail
+            curl -fsSL 'https://raw.githubusercontent.com/nvm-sh/nvm/{{ nvm_version }}/install.sh' | bash
+          args:
+            executable: /bin/bash
+            creates: "{{ dev_home }}/.nvm/nvm.sh"
+          environment:
+            HOME: "{{ dev_home }}"
+            NVM_DIR: "{{ dev_home }}/.nvm"
+            PROFILE: /dev/null
+
+        - name: Install Node LTS if not installed and set NVM default
+          ansible.builtin.shell: |
+            export NVM_DIR="$HOME/.nvm"
+            source "$NVM_DIR/nvm.sh" || exit 1
+            requested={{ node_version | quote }}
+            current=$(nvm version "$requested")
+            if [ "$current" = N/A ] || [ -z "$current" ]; then
+              nvm install "$requested" || exit 1
+              current=$(nvm version "$requested")
+              echo DEV_SETUP_CHANGED
+            fi
+            test "$current" != N/A && test -n "$current" || exit 1
+            if [ "$(nvm version default)" != "$current" ]; then
+              nvm alias default "$current" || exit 1
+              echo DEV_SETUP_CHANGED
+            fi
+            nvm use default >/dev/null && node --version && npm --version
+          args:
+            executable: /bin/bash
+          environment:
+            HOME: "{{ dev_home }}"
+          register: node_result
+          changed_when: "'DEV_SETUP_CHANGED' in node_result.stdout"
+
+    - name: Install AI coding CLIs without sudo or authentication
+      tags: [ai]
+      block:
+        - name: Install Codex via npm if not already available
+          when: install_codex | bool
+          ansible.builtin.shell: |
+            export NVM_DIR="$HOME/.nvm"
+            source "$NVM_DIR/nvm.sh" || exit 1
+            nvm use default >/dev/null || exit 1
+            if ! command -v codex >/dev/null 2>&1; then
+              npm install -g @openai/codex || exit 1
+              echo DEV_SETUP_CHANGED
+            fi
+            codex --version
+          args:
+            executable: /bin/bash
+          environment:
+            HOME: "{{ dev_home }}"
+            PATH: "{{ dev_path }}"
+          register: codex_result
+          changed_when: "'DEV_SETUP_CHANGED' in codex_result.stdout"
+          tags: [codex]
+
+        - name: Install Claude Code using the official native installer
+          when: install_claude | bool
+          ansible.builtin.shell: |
+            set -o pipefail
+            if [ -s "$HOME/.nvm/nvm.sh" ]; then
+              source "$HOME/.nvm/nvm.sh"
+              nvm use default >/dev/null 2>&1 || true
+            fi
+            if ! command -v claude >/dev/null 2>&1; then
+              curl -fsSL https://claude.ai/install.sh | bash || exit 1
+              echo DEV_SETUP_CHANGED
+            fi
+            claude --version
+          args:
+            executable: /bin/bash
+          environment:
+            HOME: "{{ dev_home }}"
+            PATH: "{{ dev_path }}"
+          register: claude_result
+          changed_when: "'DEV_SETUP_CHANGED' in claude_result.stdout"
+          tags: [claude]
+
+        - name: Install Kiro CLI using its official installer
+          when: install_kiro | bool
+          ansible.builtin.shell: |
+            set -o pipefail
+            if ! command -v kiro-cli >/dev/null 2>&1; then
+              curl -fsSL https://cli.kiro.dev/install | bash || exit 1
+              echo DEV_SETUP_CHANGED
+            fi
+            kiro-cli --version
+          args:
+            executable: /bin/bash
+          environment:
+            HOME: "{{ dev_home }}"
+            PATH: "{{ dev_path }}"
+          register: kiro_result
+          changed_when: "'DEV_SETUP_CHANGED' in kiro_result.stdout"
+          tags: [kiro]
+
+    - name: Post-install instructions
+      ansible.builtin.debug:
+        msg:
+          - 'Open a fresh terminal or run source ~/.bashrc.'
+          - 'Log out and back in (or run newgrp docker) to activate Docker group membership.'
+          - 'Authenticate separately: codex login; claude; kiro-cli login.'
+          - 'Create a Kubernetes cluster when needed: kind create cluster --name dev.'
+          - 'Check: java -version; mvn -v; go version; docker version; kubectl version --client; helm version; node -v.'
+      tags: [always]
